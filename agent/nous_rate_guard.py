@@ -9,9 +9,12 @@ retries x 3 Hermes retries), all counted against RPH.
 from __future__ import annotations
 
 import contextlib
+import enum
 import json
 import logging
 import os
+import re
+import stat
 import time
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional
@@ -51,25 +54,161 @@ def _state_path(*, anonymous: bool = False) -> str:
     return os.path.join(base, "rate_limits", "nous-anonymous.json" if anonymous else "nous.json")
 
 
-@contextlib.contextmanager
-def _state_lock(path: str, *, timeout: float):
-    """Hold the state file's sibling ``.lock``; yields whether it is held.
+class _Lock(enum.Enum):
+    """What :func:`_state_lock` got. Only ``HELD`` may change the state file."""
+    HELD = "held"  # this process holds the gate
+    BUSY = "busy"  # a live holder, or one whose death cannot be proven or that cannot be taken over
+    UNUSABLE = "unusable"  # no gate can be made here (state directory not writable, disk full): nothing is written
 
-    The one ownership rule for the state file: only the holder writes or removes it. A caller that did not get the
-    lock within ``timeout`` (0 tries once) changes nothing, so a holder that stalls mid-correction (a paused process)
-    can never be overwritten, nor overwrite a state it did not re-read under the lock."""
-    from pathlib import Path
-    from pm.filesystem import lock_path
-    fd = None
+
+# The gate is ``<state>.gate``: a directory holding exactly one empty file, named by its holder. It is the one
+# serialization point for every change to the state file (record, clear, a reader's correction). Making a directory
+# needs only what writing the state file needs (a writable ``rate_limits``), so it works where flock does not (ENOLCK)
+# and no sibling file's permissions can lock a writer out, or let one past a live holder. Nothing is ever opened for
+# reading or followed through a symlink, and no permission is ever changed.
+_NOT_HELD = {_Lock.BUSY: "its state file is locked by another process",
+             _Lock.UNUSABLE: "its state directory is not writable"}
+_HOLDER_RE = re.compile(r"^holder_pid(\d+)_ns(\d+|x)_st(\d+|x)_([0-9a-f]{16})$")
+_GATE_POLL_S = 0.05
+_OWN_START: dict[int, Optional[str]] = {}  # by pid: a forked child is another process
+
+
+def _process_start(pid: int) -> Optional[str]:
+    # Never mix boot-relative ticks with an epoch estimate if /proc becomes unreadable.
+    import sys
+    if sys.platform.startswith("linux"):
+        from hermes_cli._subprocess_compat import process_start_time_stdlib
+        start = process_start_time_stdlib(pid)
+    else:
+        from gateway.status import get_process_start_time
+        start = get_process_start_time(pid)
+    return str(start) if start is not None else None
+
+
+def _holder_name() -> str:
+    """A fresh holder name for this acquisition: pid, pid namespace and start time (to judge it dead later), and a
+    random token, so a name is never reused and a takeover renames exactly the holder it judged."""
+    from process_identity import pid_namespace_id
+    pid = os.getpid()
+    if pid not in _OWN_START:
+        _OWN_START[pid] = _process_start(pid)
+    return f"holder_pid{pid}_ns{pid_namespace_id() or 'x'}_st{_OWN_START[pid] or 'x'}_{os.urandom(8).hex()}"
+
+
+def _holder_is_dead(name: str) -> bool:
+    """True only on proof: the holder's pid is gone in this pid namespace, or it now names another process (a
+    different start time: pid reuse, a reboot, the same pid in a restarted container). A foreign or unknown
+    namespace, or a probe that cannot decide, keeps the holder live."""
+    from process_identity import holder_pid_checkable, holder_process_is_dead
+    match = _HOLDER_RE.match(name)
+    if match is None:
+        return False
+    pid, ns, start = int(match.group(1)), match.group(2), match.group(3)
+    holder = f"pid={pid}" + ("" if ns == "x" else f":pidns={ns}")
+    if not holder_pid_checkable(holder):
+        return False
+    if pid != os.getpid() and holder_process_is_dead(holder):
+        return True
+    current = _process_start(pid)
+    return start != "x" and current is not None and current != start
+
+
+def _gate_fd(gate: str) -> Optional[int]:
+    """The gate directory, opened without following a symlink, where the platform can do directory-relative calls;
+    None elsewhere (Windows), where paths are used."""
+    if os.listdir not in os.supports_fd or os.rename not in os.supports_dir_fd:
+        return None
+    return os.open(gate, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+
+
+def _try_gate(gate: str, name: str) -> _Lock:
+    """One attempt, never waits. Install: a private directory already holding our name is renamed onto the gate path,
+    which fails while a gate exists. Takeover: a provably dead holder's own file is renamed to ours inside the gate:
+    one taker wins, the gate never disappears or empties meanwhile, and a holder that replaced it is never touched."""
+    parent = os.path.dirname(gate)
+    staging = os.path.join(parent, f".{os.path.basename(gate)}.{name}")
     try:
-        fd = lock_path(Path(f"{path}.lock"), timeout=timeout, create_dir=True)
+        os.makedirs(parent, exist_ok=True)
+        os.mkdir(staging)
+        open(os.path.join(staging, name), "xb").close()  # windows-footgun: ok (binary, empty)
     except OSError:
-        logger.debug("Nous rate limit state lock unavailable", exc_info=True)
+        logger.debug("Nous rate limit state gate cannot be made in %s", parent, exc_info=True)
+        _remove_gate_dir(staging, name)
+        return _Lock.UNUSABLE
     try:
-        yield fd is not None
+        os.rename(staging, gate)
+        return _Lock.HELD
+    except OSError:
+        pass  # a gate is there (or the rename's answer was lost): look at it
+    finally:
+        _remove_gate_dir(staging, name)
+    try:
+        if not stat.S_ISDIR(os.lstat(gate).st_mode):
+            logger.warning("Nous rate limit state gate %s is not a directory; remove it", gate)
+            return _Lock.BUSY
+        fd = _gate_fd(gate)
+    except FileNotFoundError:
+        return _Lock.BUSY  # released meanwhile: the next attempt installs
+    except OSError:
+        logger.debug("Nous rate limit state gate %s unreadable", gate, exc_info=True)
+        return _Lock.BUSY
+    try:
+        entries = os.listdir(gate if fd is None else fd)
+        if name in entries:
+            return _Lock.HELD  # our rename went through after all
+        if not entries:  # only a platform that cannot rename onto an empty directory (Windows) gets here
+            with contextlib.suppress(OSError):
+                os.rmdir(gate)  # removes nothing but an empty directory
+            return _Lock.BUSY
+        if len(entries) != 1 or not _holder_is_dead(entries[0]):
+            return _Lock.BUSY
+        dead = entries[0]
+        try:
+            if fd is None:
+                os.rename(os.path.join(gate, dead), os.path.join(gate, name))
+            else:
+                os.rename(dead, name, src_dir_fd=fd, dst_dir_fd=fd)
+        except FileNotFoundError:
+            return _Lock.BUSY  # another process took it over first
+        except OSError:
+            logger.warning("Nous rate limit state gate %s was left by a process that is gone (%s), but this user "
+                           "cannot take it over; remove it", gate, dead, exc_info=True)
+            return _Lock.BUSY
+        logger.info("Nous rate limit state gate taken over from a process that is gone (%s)", dead)
+        return _Lock.HELD
+    except OSError:
+        logger.debug("Nous rate limit state gate %s unreadable", gate, exc_info=True)
+        return _Lock.BUSY
     finally:
         if fd is not None:
             os.close(fd)
+
+
+def _remove_gate_dir(path: str, name: str) -> None:
+    """Remove our own file and then the directory, which only goes when nothing else is in it."""
+    with contextlib.suppress(OSError):
+        os.unlink(os.path.join(path, name))
+    with contextlib.suppress(OSError):
+        os.rmdir(path)
+
+
+@contextlib.contextmanager
+def _state_lock(path: str, *, timeout: float):
+    """Hold the state file's gate; yields a :class:`_Lock`.
+
+    The one ownership rule for the state file: only the gate's holder writes or removes it. A caller that met a holder
+    for ``timeout`` (0 tries once and never waits) changes nothing, so a holder that stalls mid-correction (a paused
+    process) can never be overwritten, nor overwrite a state it did not re-read under the gate. A holder that died is
+    taken over once its death is proven; one whose death cannot be proven (another pid namespace) keeps the gate."""
+    gate, name = f"{path}.gate", _holder_name()
+    deadline = time.monotonic() + timeout
+    while (got := _try_gate(gate, name)) is _Lock.BUSY and time.monotonic() < deadline:
+        time.sleep(_GATE_POLL_S)
+    try:
+        yield got
+    finally:
+        if got is _Lock.HELD:
+            _remove_gate_dir(gate, name)
 
 
 def _load_state(path: str) -> Optional[dict]:
@@ -200,10 +339,10 @@ def record_nous_rate_limit(
     refusal = error_context.get("welcome_refusal") if isinstance(error_context, dict) else None
     if anonymous and isinstance(refusal, dict) and refusal.get("reason") == "free_trial_used":
         state["trial_used"] = True
-    with _state_lock(_state_path(anonymous=anonymous), timeout=_STATE_LOCK_TIMEOUT_S) as held:
-        saved = held and _save_window(state, now=now, reset_at=reset_at, anonymous=anonymous)
-    if not held:  # the next 429 records it again
-        logger.warning("Nous rate limit not recorded: its state file is locked by another process")
+    with _state_lock(_state_path(anonymous=anonymous), timeout=_STATE_LOCK_TIMEOUT_S) as lock:
+        saved = lock is _Lock.HELD and _save_window(state, now=now, reset_at=reset_at, anonymous=anonymous)
+    if lock is not _Lock.HELD:  # the next 429 records it again
+        logger.warning("Nous rate limit not recorded: %s", _NOT_HELD[lock])
     elif saved:
         logger.info("Nous rate limit recorded: resets in %.0fs (at %.0f)", reset_at - now, reset_at)
 
@@ -228,8 +367,9 @@ def active_nous_cooldown(*, anonymous: bool = False) -> Optional[NousCooldown]:
     state is removed, and so is one whose re-anchored wait cannot be saved (the next 429 records it
     again). Both corrections re-read the state under :func:`_state_lock` and act on that, so a clear or
     a newer 429 committed since the first read stands. The lock is tried once and never waited for
-    (this read runs on event loops, via auxiliary client resolution): when it is busy this read answers
-    no cooldown and leaves the file to its holder.
+    (this read runs on event loops, via auxiliary client resolution). Without it (busy, or no gate)
+    this read changes nothing and answers from the file as it is now, so a 429 published since the
+    first read counts, and a skewed wait keeps its stored, longer deadline until a holder moves it.
     """
     path = _state_path(anonymous=anonymous)
     try:
@@ -237,12 +377,15 @@ def active_nous_cooldown(*, anonymous: bool = False) -> Optional[NousCooldown]:
         if state is None:
             return None
         if _phase(state, time.time())[0] != "active":
-            with _state_lock(path, timeout=0) as held:
-                if not held or (state := _load_state(path)) is None:
+            with _state_lock(path, timeout=0) as lock:
+                if (state := _load_state(path)) is None:
                     return None
                 now = time.time()
                 phase, window = _phase(state, now)
-                if phase == "expired" or (phase == "skewed" and not _save_window(
+                if lock is not _Lock.HELD:
+                    if phase == "expired":
+                        return None
+                elif phase == "expired" or (phase == "skewed" and not _save_window(
                         state, now=now, reset_at=now + window, anonymous=anonymous)):
                     with contextlib.suppress(OSError):
                         os.unlink(path)
@@ -270,11 +413,11 @@ def clear_nous_rate_limit(*, anonymous: bool = False) -> None:
     if not os.path.lexists(path):
         return  # the usual case after a successful request: nothing to clear, no lock to take
     try:
-        with _state_lock(path, timeout=_STATE_LOCK_TIMEOUT_S) as held:
-            if held:
+        with _state_lock(path, timeout=_STATE_LOCK_TIMEOUT_S) as lock:
+            if lock is _Lock.HELD:
                 os.unlink(path)
-        if not held:  # the cooldown stays until its own reset, or the next clear
-            logger.warning("Nous rate limit not cleared: its state file is locked by another process")
+        if lock is not _Lock.HELD:  # the cooldown stays until its own reset, or the next clear
+            logger.warning("Nous rate limit not cleared: %s", _NOT_HELD[lock])
     except FileNotFoundError:
         pass
     except OSError as exc:

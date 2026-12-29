@@ -293,17 +293,12 @@ class TestCooldownAcrossClockSteps:
     @staticmethod
     @contextlib.contextmanager
     def _held_lock(anonymous=False):
-        """Another process holding the state lock (paused mid-correction): a separate descriptor's flock."""
-        from pathlib import Path
+        """Another live holder of the state gate (paused mid-correction): this process, under another name."""
         from agent import nous_rate_guard as guard
-        from pm.filesystem import lock_path
 
-        fd = lock_path(Path(f"{guard._state_path(anonymous=anonymous)}.lock"), timeout=1, create_dir=True)
-        assert fd is not None
-        try:
+        with guard._state_lock(guard._state_path(anonymous=anonymous), timeout=1) as got:
+            assert got is guard._Lock.HELD
             yield
-        finally:
-            os.close(fd)
 
     @staticmethod
     def _paused_after_relock(monkeypatch, other_session):
@@ -380,7 +375,8 @@ class TestCooldownAcrossClockSteps:
 
     @pytest.mark.parametrize("phase", ["skewed", "expired"])
     def test_a_reader_never_waits_for_the_lock(self, wall, monkeypatch, phase):
-        """It runs on event loops (auxiliary client resolution): a busy lock answers no cooldown at once."""
+        """It runs on event loops (auxiliary client resolution): a busy lock answers at once from the file as it
+        stands, without correcting it. A skewed wait keeps its stored, longer deadline (as main reads it)."""
         from agent import nous_rate_guard as guard
 
         wall.now = self.REAL + (86400 if phase == "skewed" else 0)
@@ -396,9 +392,349 @@ class TestCooldownAcrossClockSteps:
             reader.join(5)
             waited = reader.is_alive()
         reader.join()
-        assert not waited and answers == [None]
+        expected = guard.NousCooldown(self.REAL + 86400 + 300) if phase == "skewed" else None
+        assert not waited and answers == [expected]
         with open(guard._state_path(), encoding="utf-8-sig") as f:
             assert f.read() == before
+
+    def test_a_busy_reader_sees_a_429_the_holder_published_after_its_first_read(self, wall, monkeypatch):
+        """The first read found an expired wait; meanwhile the lock holder saved a new 429. The busy reader must
+        not answer from its stale first read and let a request through."""
+        from agent import nous_rate_guard as guard
+
+        guard.record_nous_rate_limit()
+        wall.now = self.REAL + 301
+        real_load, calls = guard._load_state, []
+
+        def load(path):
+            calls.append(path)
+            state = real_load(path)
+            if len(calls) == 1:  # the holder publishes the newer 429 right after this read
+                guard._save_window({}, now=wall.now, reset_at=wall.now + 900, anonymous=False)
+            return state
+
+        monkeypatch.setattr(guard, "_load_state", load)
+        with self._held_lock():
+            assert guard.active_nous_cooldown() == guard.NousCooldown(self.REAL + 301 + 900)
+        with open(guard._state_path(), encoding="utf-8-sig") as f:
+            assert json.load(f)["reset_at"] == self.REAL + 301 + 900
+
+    # ---- one gate for every change, whatever happens to the old sibling .lock ----
+
+    @staticmethod
+    def _spoil_lock_file(kind, monkeypatch, tmp_path):
+        """The old flock file becomes unusable: unreadable (another user's), flock unsupported (ENOLCK), or a symlink
+        to an unrelated file (whose bytes and mode must stay as they are)."""
+        import errno
+        import fcntl
+        from agent import nous_rate_guard as guard
+
+        lock = f"{guard._state_path()}.lock"
+        os.makedirs(os.path.dirname(lock), exist_ok=True)
+        if kind == "enolck":
+            def flock(*_args):
+                raise OSError(errno.ENOLCK, "No locks available")
+            monkeypatch.setattr(fcntl, "flock", flock)
+            return None
+        if kind == "unreadable":
+            if os.geteuid() == 0:
+                pytest.skip("root opens any file")
+            open(lock, "a").close()
+            os.chmod(lock, 0o000)
+            return None
+        unrelated = tmp_path / "unrelated-secret"
+        unrelated.write_text("secret")
+        unrelated.chmod(0o600)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(lock)
+        os.symlink(unrelated, lock)
+        return unrelated
+
+    @staticmethod
+    def _holder(pid, *, ns=None, start="x"):
+        from process_identity import pid_namespace_id
+
+        return f"holder_pid{pid}_ns{ns or pid_namespace_id() or 'x'}_st{start}_{'0' * 16}"
+
+    @staticmethod
+    def _plant_gate(*names):
+        from agent import nous_rate_guard as guard
+
+        gate = f"{guard._state_path()}.gate"
+        os.makedirs(gate)
+        for name in names:
+            open(os.path.join(gate, name), "x").close()
+        return gate
+
+    @staticmethod
+    def _dead_pid():
+        import subprocess
+        import sys
+
+        child = subprocess.Popen([sys.executable, "-c", "pass"])
+        child.wait()
+        return child.pid
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX permissions, flock and symlinks")
+    @pytest.mark.parametrize("kind", ["unreadable", "enolck", "symlink"])
+    def test_an_unusable_lock_file_does_not_matter(self, wall, monkeypatch, tmp_path, caplog, kind):
+        import stat
+        from agent import nous_rate_guard as guard
+
+        unrelated = self._spoil_lock_file(kind, monkeypatch, tmp_path)
+        caplog.set_level(logging.DEBUG, logger=guard.__name__)
+        wall.now = self.REAL + 86400
+        guard.record_nous_rate_limit()
+        wall.now = self.REAL
+        assert guard.active_nous_cooldown() == guard.NousCooldown(self.REAL + 300)  # corrected, under the gate
+        with open(guard._state_path(), encoding="utf-8-sig") as f:
+            assert json.load(f)["reset_at"] == self.REAL + 300
+        guard.clear_nous_rate_limit()
+        assert not os.path.exists(guard._state_path())
+        guard.record_nous_rate_limit(free_plan={"org_id": "org-1"})
+        guard.clear_upgraded_free_plan_limit("org-1")
+        assert not os.path.exists(guard._state_path())
+        assert "locked by another process" not in caplog.text
+        assert sorted(os.listdir(os.path.dirname(guard._state_path()))) == (["nous.json.lock"] if kind != "enolck" else [])
+        if unrelated is not None:
+            assert unrelated.read_text() == "secret" and stat.S_IMODE(unrelated.stat().st_mode) == 0o600
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX permissions and flock")
+    @pytest.mark.parametrize("kind", ["unreadable", "enolck"])
+    def test_a_live_holder_keeps_the_gate_when_the_lock_file_turns_unusable(self, wall, monkeypatch, tmp_path,
+                                                                           caplog, kind):
+        """Nothing gets past a live holder: a sibling file it no longer matters for cannot open a second way in."""
+        from agent import nous_rate_guard as guard
+
+        wall.now = self.REAL + 86400
+        guard.record_nous_rate_limit()
+        wall.now = self.REAL
+        with open(guard._state_path(), encoding="utf-8-sig") as f:
+            before = f.read()
+        monkeypatch.setattr(guard, "_STATE_LOCK_TIMEOUT_S", 0.05)
+        caplog.set_level(logging.WARNING, logger=guard.__name__)
+        with self._held_lock():
+            self._spoil_lock_file(kind, monkeypatch, tmp_path)
+            guard.record_nous_rate_limit(default_cooldown=900.0)
+            guard.clear_nous_rate_limit()
+            assert guard.active_nous_cooldown() == guard.NousCooldown(self.REAL + 86400 + 300)
+            with open(guard._state_path(), encoding="utf-8-sig") as f:
+                assert f.read() == before
+        assert "Nous rate limit not recorded: its state file is locked by another process" in caplog.text
+        assert "Nous rate limit not cleared: its state file is locked by another process" in caplog.text
+
+    @pytest.mark.skipif(not os.path.exists("/proc/self/stat"), reason="Linux boot-relative start ticks")
+    def test_clock_step_cannot_steal_a_live_gate(self, wall, monkeypatch):
+        import psutil
+        from agent import nous_rate_guard as guard
+
+        path = guard._state_path()
+        with guard._state_lock(path, timeout=0) as first:
+            assert first is guard._Lock.HELD
+            shifted = psutil.boot_time() + 3600
+            monkeypatch.setattr(psutil._pslinux, "boot_time", lambda: shifted)
+            with guard._state_lock(path, timeout=0) as second:
+                assert second is guard._Lock.BUSY
+
+    @pytest.mark.skipif(os.name == "nt", reason="pid namespaces and process start times as on POSIX")
+    @pytest.mark.parametrize("who", ["exited", "reused-pid", "earlier-run-of-this-pid"])
+    def test_a_dead_holders_gate_is_taken_over(self, wall, caplog, who):
+        from agent import nous_rate_guard as guard
+
+        if who == "exited":
+            name = self._holder(self._dead_pid())
+        elif who == "reused-pid":  # a live process now has that pid, started at another time
+            name = self._holder(os.getppid(), start="1")
+        else:  # a restarted container's process 1, say: same pid, earlier start
+            name = self._holder(os.getpid(), start="1")
+        gate = self._plant_gate(name)
+        caplog.set_level(logging.INFO, logger=guard.__name__)
+        guard.record_nous_rate_limit()
+        assert guard.active_nous_cooldown() == guard.NousCooldown(self.REAL + 300)
+        assert "taken over from a process that is gone" in caplog.text
+        assert not os.path.exists(gate)
+
+    def test_a_reader_takes_over_a_dead_holder_without_waiting(self, wall):
+        from agent import nous_rate_guard as guard
+
+        guard.record_nous_rate_limit()
+        wall.now = self.REAL + 301
+        gate = self._plant_gate(self._holder(self._dead_pid()))
+        assert guard.active_nous_cooldown() is None
+        assert not os.path.exists(guard._state_path()) and not os.path.exists(gate)
+
+    @pytest.mark.parametrize("entries", ["foreign-namespace", "unknown-start", "not-a-holder", "two-holders"])
+    def test_a_holder_not_proven_dead_keeps_the_gate(self, wall, monkeypatch, caplog, entries):
+        from agent import nous_rate_guard as guard
+
+        names = {"foreign-namespace": [self._holder(self._dead_pid(), ns="1")],
+                 "unknown-start": [self._holder(os.getppid())],
+                 "not-a-holder": ["something-else"],
+                 "two-holders": [self._holder(self._dead_pid()), self._holder(self._dead_pid(), start="2")]}[entries]
+        gate = self._plant_gate(*names)
+        monkeypatch.setattr(guard, "_STATE_LOCK_TIMEOUT_S", 0.05)
+        caplog.set_level(logging.WARNING, logger=guard.__name__)
+        guard.record_nous_rate_limit()
+        assert not os.path.exists(guard._state_path())
+        assert sorted(os.listdir(gate)) == sorted(names)
+        assert "Nous rate limit not recorded: its state file is locked by another process" in caplog.text
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX permissions")
+    def test_a_dead_holder_this_user_cannot_take_over_is_reported(self, wall, monkeypatch, caplog):
+        """A gate left by root (here: a directory this user may not write), whose holder is gone."""
+        from agent import nous_rate_guard as guard
+
+        if os.geteuid() == 0:
+            pytest.skip("root writes anywhere")
+        name = self._holder(self._dead_pid())
+        gate = self._plant_gate(name)
+        os.chmod(gate, 0o500)
+        try:
+            monkeypatch.setattr(guard, "_STATE_LOCK_TIMEOUT_S", 0.05)
+            caplog.set_level(logging.WARNING, logger=guard.__name__)
+            guard.record_nous_rate_limit()
+            assert not os.path.exists(guard._state_path()) and os.listdir(gate) == [name]
+            assert "cannot take it over; remove it" in caplog.text
+        finally:
+            os.chmod(gate, 0o700)
+
+    @pytest.mark.skipif(os.name == "nt", reason="symlinks")
+    def test_a_symlinked_gate_is_never_followed(self, wall, monkeypatch, tmp_path, caplog):
+        from agent import nous_rate_guard as guard
+
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        name = self._holder(self._dead_pid())
+        (elsewhere / name).touch()
+        os.makedirs(os.path.dirname(guard._state_path()), exist_ok=True)
+        os.symlink(elsewhere, f"{guard._state_path()}.gate")
+        monkeypatch.setattr(guard, "_STATE_LOCK_TIMEOUT_S", 0.05)
+        caplog.set_level(logging.WARNING, logger=guard.__name__)
+        guard.record_nous_rate_limit()
+        assert not os.path.exists(guard._state_path())
+        assert os.listdir(elsewhere) == [name]
+        assert "is not a directory; remove it" in caplog.text
+
+    def test_one_of_two_takers_of_a_dead_holder_wins(self, wall, monkeypatch):
+        """Both judged the same holder dead; the second's rename of that exact name finds it gone and leaves the
+        first one's gate alone."""
+        from agent import nous_rate_guard as guard
+
+        gate = self._plant_gate(self._holder(self._dead_pid()))
+        first, real_dead, results = guard._holder_name(), guard._holder_is_dead, []
+
+        def judged_then_overtaken(name):
+            dead = real_dead(name)
+            if not results:  # the first taker runs to completion between the second's judgement and its rename
+                results.append(None)
+                results[0] = guard._try_gate(gate, first)
+            return dead
+
+        monkeypatch.setattr(guard, "_holder_is_dead", judged_then_overtaken)
+        second = guard._holder_name()
+        assert guard._try_gate(gate, second) is guard._Lock.BUSY
+        assert results == [guard._Lock.HELD] and os.listdir(gate) == [first]
+
+    def test_an_empty_gate_directory_is_no_holder(self, wall):
+        from agent import nous_rate_guard as guard
+
+        gate = self._plant_gate()
+        guard.record_nous_rate_limit()
+        assert guard.active_nous_cooldown() == guard.NousCooldown(self.REAL + 300)
+        assert not os.path.exists(gate)
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX permissions")
+    def test_no_gate_means_no_write(self, wall, monkeypatch, caplog):
+        from agent import nous_rate_guard as guard
+
+        if os.geteuid() == 0:
+            pytest.skip("root writes anywhere")
+        guard.record_nous_rate_limit()
+        wall.now = self.REAL + 301
+        directory = os.path.dirname(guard._state_path())
+        with open(guard._state_path(), encoding="utf-8-sig") as f:
+            before = f.read()
+        caplog.set_level(logging.WARNING, logger=guard.__name__)
+        os.chmod(directory, 0o500)
+        try:
+            guard.record_nous_rate_limit(default_cooldown=900.0)
+            assert guard.active_nous_cooldown() is None
+            with open(guard._state_path(), encoding="utf-8-sig") as f:
+                assert f.read() == before
+        finally:
+            os.chmod(directory, 0o700)
+        assert "Nous rate limit not recorded: its state directory is not writable" in caplog.text
+
+    def test_a_gate_that_cannot_be_made_blocks_every_write(self, wall, monkeypatch):
+        """Even where the state file itself could still be written: no change goes around the gate."""
+        import errno
+        from agent import nous_rate_guard as guard
+
+        wall.now = self.REAL + 86400
+        guard.record_nous_rate_limit()
+        wall.now = self.REAL
+        with open(guard._state_path(), encoding="utf-8-sig") as f:
+            before = f.read()
+        real_mkdir = os.mkdir
+
+        def mkdir(path, *args, **kwargs):
+            if ".gate" in os.fspath(path):
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return real_mkdir(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "mkdir", mkdir)
+        guard.record_nous_rate_limit(default_cooldown=900.0)
+        assert guard.active_nous_cooldown() == guard.NousCooldown(self.REAL + 86400 + 300)  # answered, not corrected
+        guard.clear_nous_rate_limit()
+        with open(guard._state_path(), encoding="utf-8-sig") as f:
+            assert f.read() == before
+
+    def test_the_gate_changes_no_permission(self, wall, monkeypatch):
+        """Only the state file's own atomic write may set a mode (on its temp file); the gate never does."""
+        from agent import nous_rate_guard as guard
+
+        calls, in_gate = [], []
+        for attr in ("chmod", "fchmod", "lchmod"):
+            if hasattr(os, attr):
+                real = getattr(os, attr)
+                monkeypatch.setattr(os, attr, lambda target, *a, _real=real, _attr=attr, **k: (
+                    calls.append((_attr, target, bool(in_gate))), _real(target, *a, **k))[1])
+        for helper in ("_try_gate", "_remove_gate_dir"):
+            def traced(*args, _real=getattr(guard, helper)):
+                in_gate.append(True)
+                try:
+                    return _real(*args)
+                finally:
+                    in_gate.pop()
+            monkeypatch.setattr(guard, helper, traced)
+        self._plant_gate(self._holder(self._dead_pid()))
+        wall.now = self.REAL + 86400
+        guard.record_nous_rate_limit()
+        wall.now = self.REAL
+        assert guard.active_nous_cooldown() == guard.NousCooldown(self.REAL + 300)
+        guard.clear_nous_rate_limit()
+        assert os.listdir(os.path.dirname(guard._state_path())) == []
+        assert not [c for c in calls if c[2] or ".gate" in str(c[1]) or str(c[1]).endswith(".lock")]
+
+    def test_the_gate_serializes_processes(self, rate_guard_env, tmp_path):
+        """Read-modify-write under the gate from four processes at once loses no update."""
+        import subprocess
+        import sys
+
+        counter = tmp_path / "counter"
+        counter.write_text("0")
+        script = (
+            "import sys\n"
+            "from agent import nous_rate_guard as g\n"
+            "for _ in range(25):\n"
+            "    with g._state_lock(g._state_path(), timeout=60) as got:\n"
+            "        assert got is g._Lock.HELD, got\n"
+            "        n = int(open(sys.argv[1]).read())\n"
+            "        open(sys.argv[1], 'w').write(str(n + 1))\n")
+        env = {**os.environ, "PYTHONPATH": os.getcwd() + os.pathsep + os.environ.get("PYTHONPATH", "")}
+        workers = [subprocess.Popen([sys.executable, "-c", script, str(counter)], env=env) for _ in range(4)]
+        assert [w.wait(120) for w in workers] == [0, 0, 0, 0]
+        assert counter.read_text() == "100"
 
     def test_a_moved_cooldown_can_be_cleared(self, wall):
         from agent import nous_rate_guard as guard
