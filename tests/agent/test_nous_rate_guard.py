@@ -338,6 +338,7 @@ class TestCooldownAcrossClockSteps:
         calls = self._paused_after_relock(monkeypatch, lambda: guard.record_nous_rate_limit(
             default_cooldown=900.0, free_plan={"org_id": "org-2"}))
         caplog.set_level(logging.INFO, logger=guard.__name__)
+        caplog.clear()  # Exclude the successful setup write even when INFO was already enabled.
         cooldown = guard.active_nous_cooldown()
         assert len(calls) == 2
         assert "Nous rate limit recorded" not in caplog.text
