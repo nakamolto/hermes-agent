@@ -25,6 +25,8 @@ from hermes_cli.auth_constants import _decode_jwt_claims
 
 logger = logging.getLogger(__name__)
 
+# How long a 429 record or a clear waits for the state lock before giving up its write (readers never wait).
+_STATE_LOCK_TIMEOUT_S = 2.0
 # Reset windows shorter than this are transient upstream jitter, not a quota
 # exhaustion worth a cross-session breaker trip.
 _MIN_RESET_FOR_BREAKER_SECONDS = 60.0
@@ -47,6 +49,44 @@ def _state_path(*, anonymous: bool = False) -> str:
     # Signing in must not inherit the anonymous allowance's cooldown (or clear it for
     # another anonymous session). Keep the existing named-account file unchanged.
     return os.path.join(base, "rate_limits", "nous-anonymous.json" if anonymous else "nous.json")
+
+
+@contextlib.contextmanager
+def _state_lock(path: str, *, timeout: float):
+    """Hold the state file's sibling ``.lock``; yields whether it is held.
+
+    The one ownership rule for the state file: only the holder writes or removes it. A caller that did not get the
+    lock within ``timeout`` (0 tries once) changes nothing, so a holder that stalls mid-correction (a paused process)
+    can never be overwritten, nor overwrite a state it did not re-read under the lock."""
+    from pathlib import Path
+    from pm.filesystem import lock_path
+    fd = None
+    try:
+        fd = lock_path(Path(f"{path}.lock"), timeout=timeout, create_dir=True)
+    except OSError:
+        logger.debug("Nous rate limit state lock unavailable", exc_info=True)
+    try:
+        yield fd is not None
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _load_state(path: str) -> Optional[dict]:
+    with open(path, encoding="utf-8-sig") as f:
+        state = json.load(f)
+    return state if isinstance(state, dict) else None
+
+
+def _phase(state: dict, now: float) -> tuple[str, float]:
+    """``active``, ``expired`` or ``skewed`` (more time left than the whole recorded wait: the clock was stepped back
+    since), with the recorded wait."""
+    reset_at = state.get("reset_at", 0)
+    window = (_safe_float(state.get("reset_seconds"), 0.0)
+              or reset_at - _safe_float(state.get("recorded_at"), 0.0))
+    if 0 < window < reset_at - now:
+        return "skewed", window
+    return ("active" if reset_at > now else "expired"), window
 
 
 @dataclass(frozen=True)
@@ -160,12 +200,17 @@ def record_nous_rate_limit(
     refusal = error_context.get("welcome_refusal") if isinstance(error_context, dict) else None
     if anonymous and isinstance(refusal, dict) and refusal.get("reason") == "free_trial_used":
         state["trial_used"] = True
-    if _save_window(state, now=now, reset_at=reset_at, anonymous=anonymous):
+    with _state_lock(_state_path(anonymous=anonymous), timeout=_STATE_LOCK_TIMEOUT_S) as held:
+        saved = held and _save_window(state, now=now, reset_at=reset_at, anonymous=anonymous)
+    if not held:  # the next 429 records it again
+        logger.warning("Nous rate limit not recorded: its state file is locked by another process")
+    elif saved:
         logger.info("Nous rate limit recorded: resets in %.0fs (at %.0f)", reset_at - now, reset_at)
 
 
 def _save_window(state: dict, *, now: float, reset_at: float, anonymous: bool) -> bool:
-    """Stamp the wait [now, reset_at] onto *state* and publish it; False when it could not be written."""
+    """Stamp the wait [now, reset_at] onto *state* and publish it (the caller holds :func:`_state_lock`); False
+    when it could not be written."""
     state.update(reset_at=reset_at, recorded_at=now, reset_seconds=reset_at - now)
     try:
         atomic_write_text(_state_path(anonymous=anonymous), json.dumps(state))
@@ -179,28 +224,31 @@ def active_nous_cooldown(*, anonymous: bool = False) -> Optional[NousCooldown]:
     """Active cooldown; old files have no plan attribution and retain plain rate-limit recovery.
 
     More time left than the whole recorded wait means the clock was stepped back since. The wait then
-    restarts from now, on disk: a bound applied only here would start over on every read. If it cannot
-    be saved the cooldown is dropped; the next 429 records it again.
+    restarts from now, on disk: a bound applied only here would start over on every read. An expired
+    state is removed, and so is one whose re-anchored wait cannot be saved (the next 429 records it
+    again). Both corrections re-read the state under :func:`_state_lock` and act on that, so a clear or
+    a newer 429 committed since the first read stands. The lock is tried once and never waited for
+    (this read runs on event loops, via auxiliary client resolution): when it is busy this read answers
+    no cooldown and leaves the file to its holder.
     """
     path = _state_path(anonymous=anonymous)
     try:
-        with open(path, encoding="utf-8-sig") as f:
-            state = json.load(f)
-        if not isinstance(state, dict):
+        state = _load_state(path)
+        if state is None:
             return None
-        now = time.time()
-        reset_at = state.get("reset_at", 0)
-        window = (_safe_float(state.get("reset_seconds"), 0.0)
-                  or reset_at - _safe_float(state.get("recorded_at"), 0.0))
-        active = reset_at > now
-        if 0 < window < reset_at - now:
-            active = _save_window(state, now=now, reset_at=now + window, anonymous=anonymous)
-        if active:
-            return NousCooldown(state["reset_at"], state.get("org_id"), state.get("billing_url"),
-                                state.get("trial_used") is True)
-        with contextlib.suppress(OSError):
-            os.unlink(path)
-        return None
+        if _phase(state, time.time())[0] != "active":
+            with _state_lock(path, timeout=0) as held:
+                if not held or (state := _load_state(path)) is None:
+                    return None
+                now = time.time()
+                phase, window = _phase(state, now)
+                if phase == "expired" or (phase == "skewed" and not _save_window(
+                        state, now=now, reset_at=now + window, anonymous=anonymous)):
+                    with contextlib.suppress(OSError):
+                        os.unlink(path)
+                    return None
+        return NousCooldown(state["reset_at"], state.get("org_id"), state.get("billing_url"),
+                            state.get("trial_used") is True)
     except (OSError, json.JSONDecodeError, TypeError):
         return None
 
@@ -218,8 +266,15 @@ def clear_upgraded_free_plan_limit(org_id: str) -> None:
 
 def clear_nous_rate_limit(*, anonymous: bool = False) -> None:
     """Clear the rate limit state (e.g., after a successful Nous request)."""
+    path = _state_path(anonymous=anonymous)
+    if not os.path.lexists(path):
+        return  # the usual case after a successful request: nothing to clear, no lock to take
     try:
-        os.unlink(_state_path(anonymous=anonymous))
+        with _state_lock(path, timeout=_STATE_LOCK_TIMEOUT_S) as held:
+            if held:
+                os.unlink(path)
+        if not held:  # the cooldown stays until its own reset, or the next clear
+            logger.warning("Nous rate limit not cleared: its state file is locked by another process")
     except FileNotFoundError:
         pass
     except OSError as exc:

@@ -1,7 +1,10 @@
 """Tests for agent/nous_rate_guard.py — cross-session Nous Portal rate limit guard."""
 
+import contextlib
 import json
+import logging
 import os
+import threading
 import time
 from types import SimpleNamespace
 
@@ -244,6 +247,157 @@ class TestCooldownAcrossClockSteps:
         assert guard.nous_rate_limit_remaining() == 300
         wall.now = self.REAL + 301
         assert guard.nous_rate_limit_remaining() is None
+
+    @staticmethod
+    def _after_first_read(monkeypatch, action):
+        """Run *action* (another session) right after the reader's first read of the state file."""
+        from agent import nous_rate_guard as guard
+
+        real_load, reads = json.load, []
+
+        def load(fp, *args, **kwargs):
+            state = real_load(fp, *args, **kwargs)
+            reads.append(state)
+            if len(reads) == 1:
+                action()
+            return state
+
+        monkeypatch.setattr(guard.json, "load", load)
+
+    @pytest.mark.parametrize("phase", ["skewed", "expired"])
+    def test_a_clear_committed_after_the_read_stays_cleared(self, wall, monkeypatch, phase):
+        from agent import nous_rate_guard as guard
+
+        wall.now = self.REAL + (86400 if phase == "skewed" else 0)
+        guard.record_nous_rate_limit()
+        wall.now = self.REAL + (0 if phase == "skewed" else 301)
+        self._after_first_read(monkeypatch, guard.clear_nous_rate_limit)
+        assert guard.active_nous_cooldown() is None
+        assert not os.path.exists(guard._state_path())
+
+    @pytest.mark.parametrize("phase", ["skewed", "expired"])
+    def test_a_newer_429_committed_after_the_read_is_kept(self, wall, monkeypatch, phase):
+        from agent import nous_rate_guard as guard
+
+        wall.now = self.REAL + (86400 if phase == "skewed" else 0)
+        guard.record_nous_rate_limit()
+        wall.now = self.REAL + (0 if phase == "skewed" else 301)
+        newer = {"org_id": "org-2", "billing_url": "https://portal.test/b2"}
+        self._after_first_read(monkeypatch, lambda: guard.record_nous_rate_limit(
+            default_cooldown=900.0, free_plan=newer))
+        cooldown = guard.active_nous_cooldown()
+        assert cooldown == guard.NousCooldown(wall.now + 900, "org-2", "https://portal.test/b2")
+        with open(guard._state_path(), encoding="utf-8-sig") as f:
+            assert json.load(f)["reset_at"] == wall.now + 900
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _held_lock(anonymous=False):
+        """Another process holding the state lock (paused mid-correction): a separate descriptor's flock."""
+        from pathlib import Path
+        from agent import nous_rate_guard as guard
+        from pm.filesystem import lock_path
+
+        fd = lock_path(Path(f"{guard._state_path(anonymous=anonymous)}.lock"), timeout=1, create_dir=True)
+        assert fd is not None
+        try:
+            yield
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _paused_after_relock(monkeypatch, other_session):
+        """Pause the reader right after its re-read under the lock and run *other_session* to completion meanwhile."""
+        from agent import nous_rate_guard as guard
+
+        real_load, calls = guard._load_state, []
+
+        def load(path):
+            state = real_load(path)
+            calls.append(state)
+            if len(calls) == 2:  # the re-read, under the lock
+                worker = threading.Thread(target=other_session)
+                worker.start()
+                worker.join(10)
+                assert not worker.is_alive()
+            return state
+
+        monkeypatch.setattr(guard, "_load_state", load)
+        return calls
+
+    @pytest.mark.parametrize("phase", ["skewed", "expired"])
+    def test_a_429_while_a_paused_reader_holds_the_lock_is_not_written_under_it(self, wall, monkeypatch, caplog, phase):
+        """Writing after the lock wait would be overwritten (re-anchor) or deleted (expiry) by the resuming reader
+        while the writer reported it recorded. The writer gives up instead; the next 429 records it again."""
+        from agent import nous_rate_guard as guard
+
+        wall.now = self.REAL + (86400 if phase == "skewed" else 0)
+        guard.record_nous_rate_limit()
+        wall.now = self.REAL + (0 if phase == "skewed" else 301)
+        monkeypatch.setattr(guard, "_STATE_LOCK_TIMEOUT_S", 0.05)
+        calls = self._paused_after_relock(monkeypatch, lambda: guard.record_nous_rate_limit(
+            default_cooldown=900.0, free_plan={"org_id": "org-2"}))
+        caplog.set_level(logging.INFO, logger=guard.__name__)
+        cooldown = guard.active_nous_cooldown()
+        assert len(calls) == 2
+        assert "Nous rate limit recorded" not in caplog.text
+        assert "Nous rate limit not recorded" in caplog.text
+        if phase == "skewed":
+            assert cooldown == guard.NousCooldown(self.REAL + 300, None, None)
+            with open(guard._state_path(), encoding="utf-8-sig") as f:
+                assert json.load(f)["reset_at"] == self.REAL + 300
+        else:
+            assert cooldown is None and not os.path.exists(guard._state_path())
+
+    def test_a_clear_while_a_paused_reader_holds_the_lock_reports_it_was_not_cleared(self, wall, monkeypatch, caplog):
+        from agent import nous_rate_guard as guard
+
+        wall.now = self.REAL + 86400
+        guard.record_nous_rate_limit()
+        wall.now = self.REAL
+        monkeypatch.setattr(guard, "_STATE_LOCK_TIMEOUT_S", 0.05)
+        self._paused_after_relock(monkeypatch, guard.clear_nous_rate_limit)
+        caplog.set_level(logging.INFO, logger=guard.__name__)
+        assert guard.active_nous_cooldown() == guard.NousCooldown(self.REAL + 300, None, None)
+        assert "Nous rate limit not cleared" in caplog.text
+
+    @pytest.mark.parametrize("op", ["record", "clear"])
+    def test_a_writer_that_cannot_get_the_lock_changes_nothing(self, wall, monkeypatch, op):
+        from agent import nous_rate_guard as guard
+
+        guard.record_nous_rate_limit()
+        with open(guard._state_path(), encoding="utf-8-sig") as f:
+            before = f.read()
+        monkeypatch.setattr(guard, "_STATE_LOCK_TIMEOUT_S", 0.05)
+        with self._held_lock():
+            if op == "record":
+                guard.record_nous_rate_limit(default_cooldown=900.0)
+            else:
+                guard.clear_nous_rate_limit()
+        with open(guard._state_path(), encoding="utf-8-sig") as f:
+            assert f.read() == before
+
+    @pytest.mark.parametrize("phase", ["skewed", "expired"])
+    def test_a_reader_never_waits_for_the_lock(self, wall, monkeypatch, phase):
+        """It runs on event loops (auxiliary client resolution): a busy lock answers no cooldown at once."""
+        from agent import nous_rate_guard as guard
+
+        wall.now = self.REAL + (86400 if phase == "skewed" else 0)
+        guard.record_nous_rate_limit()
+        wall.now = self.REAL + (0 if phase == "skewed" else 301)
+        with open(guard._state_path(), encoding="utf-8-sig") as f:
+            before = f.read()
+        monkeypatch.setattr(guard, "_STATE_LOCK_TIMEOUT_S", 60.0)
+        answers = []
+        with self._held_lock():
+            reader = threading.Thread(target=lambda: answers.append(guard.active_nous_cooldown()))
+            reader.start()
+            reader.join(5)
+            waited = reader.is_alive()
+        reader.join()
+        assert not waited and answers == [None]
+        with open(guard._state_path(), encoding="utf-8-sig") as f:
+            assert f.read() == before
 
     def test_a_moved_cooldown_can_be_cleared(self, wall):
         from agent import nous_rate_guard as guard
